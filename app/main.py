@@ -8,8 +8,9 @@ Responsibilities:
     the in-process outbox-sync scheduler (app/scheduler.py).
   - Registers each functional area's routers (app/api/*).
   - Serves the static configuration/audit frontend at "/".
-  - Health check endpoint at "/health" (used by Cloud Run / any container
-    orchestrator's liveness probe).
+  - Health checks: "/health" (liveness - the process answers) and "/ready"
+    (readiness - it can also reach the database; what a load balancer in
+    front of several instances should probe, README.md section 3.7).
 
 Run locally:
     uvicorn app.main:app --reload --port 8080
@@ -22,10 +23,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import audit, auth, conversations, deliveries, events, inbox, sync, systems, topics, users
 from app.config import get_settings
+from app import database
 from app.database import close_pool, init_pool
 from app.scheduler import start_scheduler, stop_scheduler
 
@@ -68,6 +71,22 @@ app.include_router(users.router)
 async def health() -> dict:
     """Used by Cloud Run / external monitoring to check availability."""
     return {"status": "ok"}
+
+
+@app.get("/ready", tags=["infra"])
+async def ready():
+    """
+    200 when this instance can serve requests, i.e. it can also reach the
+    database; 503 otherwise. Point a load balancer's health check here, not
+    at /health, so an instance that lost its database connection is taken
+    out of rotation instead of answering every request with an error.
+    """
+    try:
+        await database.ping()
+    except Exception as exc:  # any failure means "not ready": timeout, pool, psycopg
+        logger.warning("Readiness check failed: %r", exc)
+        return JSONResponse(status_code=503, content={"status": "unavailable", "database": "unreachable"})
+    return {"status": "ok", "database": "ok"}
 
 
 class RevalidatingStaticFiles(StaticFiles):

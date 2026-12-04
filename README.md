@@ -301,7 +301,7 @@ System C ──POST /api/v1/events──▶ │  continuously)            │
 ```
 ticket-bridge/
 ├── app/
-│   ├── main.py                  # app startup, routers, health check
+│   ├── main.py                  # app startup, routers, /health and /ready
 │   ├── config.py                # configuration via environment variables
 │   ├── database.py              # Postgres connection pool (psycopg3)
 │   ├── scheduler.py              # in-process periodic outbox-sync trigger (APScheduler)
@@ -367,6 +367,8 @@ ticket-bridge/
 ├── uv.lock                      # pinned, reproducible dependency versions
 ├── .python-version              # Python version pinned for uv
 ├── Dockerfile
+├── docker-compose.yml           # local/dev stack: app + its own Postgres (section 3.6)
+├── docker-compose.ha.yml        # production on several VMs, shared Cloud SQL (section 3.7)
 ├── .env.example
 ├── CLAUDE.md                    # architecture rationale
 └── README.md                    # this file
@@ -738,6 +740,116 @@ docker compose up -d
 docker compose logs db | grep -i "CREATE TABLE"   # confirm the migrations actually ran
 curl -s http://localhost:8080/api/v1/topics       # should list the seeded topics
 ```
+
+### 3.7. High availability: several VMs, one Cloud SQL database
+
+The bridge can run on two (or more) VMs at once, behind a load balancer,
+with nothing to coordinate between them (CLAUDE.md Decision 22):
+
+- **Sessions and the login lockout are in the database**, so any VM can
+  serve any admin request - no sticky sessions.
+- **Every VM's scheduler can stay on.** A sync locks the outbox rows it
+  delivers (`FOR UPDATE SKIP LOCKED`) until it records the result, so two
+  VMs never deliver the same message; the second one just finds nothing
+  to do. If a VM dies mid-sync, its transaction rolls back and the other
+  VM delivers those messages on its next run.
+
+What makes it highly available is everything around the app:
+
+```
+                 systems, admins
+                        │
+                 load balancer          health check: GET /ready
+                 ┌──────┴──────┐
+               VM 1           VM 2       docker-compose.ha.yml, same .env
+          app + proxy    app + proxy
+                 └──────┬──────┘
+          Cloud SQL (regional, automatic failover)
+```
+
+**1. One shared Cloud SQL instance, itself highly available.** Every VM
+uses the same database - never `docker-compose.yml`'s `db` service, which
+would give each VM a separate bridge. Create the instance as in section
+4.2 with `--availability-type=REGIONAL` (a standby in a second zone with
+automatic failover; `gcloud sql instances patch ticket-bridge-db
+--availability-type=REGIONAL` converts an existing one). A failover keeps
+the same connection name and takes about a minute; meanwhile `/ready`
+answers 503 on both VMs and deliveries wait in the outbox. The app tests
+every pooled connection before using it, so it recovers by itself
+afterwards.
+
+**2. Run `docker-compose.ha.yml` on each VM**, with the same `.env` on
+all of them. It runs the app and the [Cloud SQL Auth
+Proxy](https://cloud.google.com/sql/docs/postgres/sql-proxy), and no
+database:
+
+```bash
+# .env - identical on every VM (start from .env.example)
+TICKET_BRIDGE_VERSION=0.19.0
+CLOUD_SQL_INSTANCE=PROJECT_ID:europe-west1:ticket-bridge-db
+CLOUD_SQL_PRIVATE_IP=false     # true if the VMs reach the instance by private IP
+DATABASE_URL=postgresql://ticketbridge:PASSWORD@cloud-sql-proxy:5432/ticketbridge
+ENVIRONMENT=production
+SECRETS_ENCRYPTION_KEY=...     # the SAME key everywhere
+```
+
+```bash
+docker compose -f docker-compose.ha.yml pull
+docker compose -f docker-compose.ha.yml up -d
+curl -s http://localhost:8080/ready    # {"status":"ok","database":"ok"}
+```
+
+The values that must match across VMs:
+
+- `SECRETS_ENCRYPTION_KEY`: a VM with a different key can't decrypt the
+  outbound secrets another VM stored, and its deliveries fail.
+- `TICKET_BRIDGE_VERSION`: never run two versions against one database.
+- `ROOT_PATH`, `SESSION_COOKIE_NAME`, `SESSION_LIFETIME_HOURS` and the
+  login lockout settings.
+
+The proxy authenticates as the VM's service account, which needs the
+*Cloud SQL Client* role (`roles/cloudsql.client`). On a Compute Engine VM
+it uses the VM's own service account, with nothing else to configure.
+For a VM outside GCP, give it a service-account key in a
+`docker-compose.override.yml` next to the HA file:
+
+```yaml
+services:
+  cloud-sql-proxy:
+    environment:
+      CSQL_PROXY_CREDENTIALS_FILE: /secrets/key.json
+    volumes:
+      - ./cloud-sql-key.json:/secrets/key.json:ro
+```
+
+and start it with `-f docker-compose.ha.yml -f docker-compose.override.yml`.
+
+**3. A load balancer in front, probing `/ready`.** `/ready` answers 200
+only when that VM can also reach the database (503 otherwise), so a VM
+that lost its connection is taken out of rotation; `/health` only says
+the process is running. On GCP, an Application Load Balancer with both
+VMs in an instance group does this; elsewhere, nginx or HAProxy with
+active health checks, or keepalived moving a virtual IP between the two.
+Integrating systems (webhooks, `POST /api/v1/events`, the inbox) and
+admins use only the load balancer's address, never a VM's.
+
+**4. Migrations run once**, from one machine, against the shared
+database - section 4.2 shows how through the proxy. For an upgrade:
+apply the new migrations, then change `TICKET_BRIDGE_VERSION` and run
+`pull` and `up -d` on each VM in turn, so the load balancer always has
+one VM to send traffic to. If a release's migrations would break the
+previous version, stop both VMs before migrating instead.
+
+**Things to know:**
+
+- **Deliveries are at least once** - as with a single VM. If a VM dies
+  after a destination accepted a webhook but before the bridge recorded
+  it, the other VM sends it again. A webhook receiver should treat the
+  same message arriving twice (same `conversation_id`, `source_ref` and
+  `status`) as harmless.
+- **A pull system should poll from one place at a time.** The inbox
+  has no leases (Decision 18): two pollers of the same system can receive
+  the same messages.
 
 ---
 
