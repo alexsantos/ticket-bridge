@@ -439,9 +439,9 @@ them into admin sessions would conflate two different trust boundaries.
 **Consciously not done**: no password-change *policy* beyond a minimum
 length (8 chars, `ChangePasswordRequest` in `schemas.py`) - no complexity
 rules, no expiry, no MFA. No self-service account creation - `users` rows
-are DB-only for now, same maturity level `api_keys` was at before
-Decision 10 (a natural next extension point if more than one human admin
-is ever needed). No pruning of expired/revoked `sessions` rows - mirrors
+were DB-only, same maturity level `api_keys` was at before Decision 10.
+*Superseded by Decision 21: admins now add users from the frontend.*
+No pruning of expired/revoked `sessions` rows - mirrors
 `api_keys`, which also never prunes; fine at this data volume.
 
 ## Decision 12 — The simulator is an independent sub-project, not part of the app
@@ -801,6 +801,68 @@ searchable in the admin panel, and accepted in place of the UUID by
   and a retry sends the stored payload unchanged (Decision 16), so the
   README tells adapters not to require it. The simulator keeps the last
   ref it saw.
+
+## Decision 21 — Admin users managed from the frontend, with one-time temporary passwords
+
+**Problem closed**: there was exactly one way into the admin panel - the
+seeded `admin` - and adding a second person meant computing a bcrypt
+hash and an `INSERT INTO users` by hand (Decision 11 had left this out
+until more than one admin was needed; the VIC team made it needed).
+Sharing the one account would have made the audit log unable to say who
+did anything.
+
+**Decision made** (0.18.0, `migrations/013_user_management.sql`,
+`app/api/users.py`): *Setup › Users* lists users and adds, resets,
+deactivates and reactivates them (`/api/v1/users`).
+
+- **The bridge generates the first password, shown once.** Adding a
+  user, or resetting one's password, returns a temporary password
+  (`generate_temporary_password`, 16 URL-safe characters) in that
+  response only - the same one-time reveal as inbound API keys
+  (Decision 10, and literally the same sheet in `app.js`). Chosen over
+  the admin typing one in, so no admin ever knows a password that stays
+  in use.
+- **...and the user must replace it before doing anything.**
+  `users.must_change_password` is set with it; `require_login` then
+  answers **403** on every admin endpoint (403, not 401 - `app.js`
+  treats any 401 as "go to login", which would loop), and only `GET
+  /auth/me` and `POST /auth/change-password` take the looser
+  `require_session`. The frontend opens the change-password sheet with
+  no Cancel and Escape blocked. The new password must differ from the
+  current one, or the temporary one could simply be kept.
+- **The seeded default is treated as a temporary password too.** 013
+  sets the flag on `admin` only while its hash is still 005's - closing
+  the "known default credential" gap Decision 11 accepted, without
+  touching deployments that already changed it. The example scripts'
+  `_admin_session.sh` says so plainly instead of failing on a 403 later.
+- **No roles.** Every user is a full admin, including over other users;
+  `audit_log` records `{username, by}` for `admin_user_created`,
+  `admin_password_reset`, `admin_user_deactivated`,
+  `admin_user_reactivated`. A read-only role would need a check on every
+  write endpoint - not done until someone needs it.
+- **Deactivate, never delete** - same as `api_keys`. Deactivating ends
+  the user's sessions (they'd be refused anyway, `require_session` joins
+  on `u.active`, but this makes it visible in `sessions`).
+  Reactivating keeps the password they had; reset it too if that's not
+  wanted.
+- **Guards that keep the panel reachable**: nobody resets or deactivates
+  themselves here (*Account › Change password* is for that), and the
+  last active user can't be deactivated (409). Since self-deactivation is
+  refused, that check only matters when two admins deactivate each other
+  at once, so the deactivate transaction locks every active user row
+  first (`FOR UPDATE`).
+- **A reset lifts the login lockout**: `_recent_failed_logins` now also
+  ignores failures before the username's latest `admin_password_reset`,
+  otherwise a locked-out user (the usual reason for a reset) would stay
+  locked out with their new temporary password.
+- **Usernames**: `^[a-z0-9][a-z0-9._-]{2,63}$` for new users, and a
+  case-insensitive duplicate check, since users inserted by hand before
+  this may have capitals.
+
+**Consciously not done**: no self-service sign-up or "forgot password"
+email (there's no mail sending in this project - another admin resets
+it), no expiry of an unused temporary password, no hard delete, no
+roles.
 
 ## What this skeleton assumes and leaves undecided
 

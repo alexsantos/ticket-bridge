@@ -14,7 +14,8 @@ Authentication of inbound calls:
      calls the same sync logic directly in-process and needs no
      authentication.
   3. Configuration/audit endpoints (/api/v1/systems, /api/v1/topics,
-     /api/v1/conversations, /api/v1/audit) - authenticated with a human
+     /api/v1/conversations, /api/v1/audit, /api/v1/deliveries,
+     /api/v1/users) - authenticated with a human
      admin session: an httpOnly cookie validated against the `sessions`
      table (`require_login` below). See app/api/auth.py. This used to be
      left to an external authentication proxy (Cloud Run IAM / IAP) - see
@@ -126,15 +127,24 @@ def generate_session_token() -> tuple[str, str]:
     return raw_token, hash_key(raw_token)
 
 
-async def require_login(
-    session_token: str | None = Cookie(default=None, alias=get_settings().session_cookie_name)
-) -> str:
+def generate_temporary_password() -> str:
     """
-    FastAPI dependency: validates the admin session cookie and returns the
-    authenticated username, or raises 401. Applied at the router level
-    (dependencies=[Depends(require_login)] on each APIRouter(...)) to
-    systems.py/topics.py/conversations.py/audit.py, mirroring how sync.py
-    applies authenticate_scheduler to every route under it.
+    A one-time password for a new user or a password reset (CLAUDE.md
+    Decision 21): shown to the admin once, stored only as a bcrypt hash,
+    and replaced by the user at their next sign-in (must_change_password).
+    """
+    return secrets.token_urlsafe(12)
+
+
+async def require_session(
+    session_token: str | None = Cookie(default=None, alias=get_settings().session_cookie_name)
+) -> dict:
+    """
+    FastAPI dependency: validates the admin session cookie and returns
+    {username, must_change_password}, or raises 401. Only GET /auth/me and
+    POST /auth/change-password use this directly - they're what a user who
+    still has a temporary password needs. Everything else uses
+    require_login, which also refuses such a user.
     """
     if session_token is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
@@ -144,7 +154,7 @@ async def require_login(
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT u.username FROM sessions s
+                SELECT u.username, u.must_change_password FROM sessions s
                 JOIN users u ON u.id = s.user_id
                 WHERE s.token_hash = %(hash)s AND s.active = TRUE
                   AND s.expires_at > now() AND u.active = TRUE
@@ -155,4 +165,24 @@ async def require_login(
 
     if row is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or invalid.")
-    return row["username"]
+    return dict(row)
+
+
+async def require_login(
+    session_token: str | None = Cookie(default=None, alias=get_settings().session_cookie_name)
+) -> str:
+    """
+    FastAPI dependency: validates the admin session cookie and returns the
+    authenticated username, or raises 401. Applied at the router level
+    (dependencies=[Depends(require_login)] on each APIRouter(...)) to
+    systems.py/topics.py/conversations.py/audit.py/deliveries.py/users.py,
+    and called by authorize_sync.
+
+    A user who still has a temporary password gets 403 until they set
+    their own (CLAUDE.md Decision 21) - 403, not 401, because the frontend
+    treats every 401 as "session expired, go to login".
+    """
+    session = await require_session(session_token)
+    if session["must_change_password"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Set a new password first.")
+    return session["username"]

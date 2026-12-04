@@ -227,7 +227,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | ① | **Inbound API key** | system → bridge (also reads its inbox, if it collects its messages) | The bridge generates it (Systems → system → *+ Generate key*), shown once; you hand it to that system's team | SHA-256 hash only | Generate a new one, then *Revoke* the old |
 | ② | **Outbound secret** | bridge → system (webhook systems only) | That system's team decides (whatever their webhook checks); you enter it in the system's settings (*Setup › Systems*) | Encrypted with ④ | Type the new value, *Save* |
-| ③ | **Admin password** | admin → admin panel | You (seeded as `admin` / `ChangeMe-Immediately!` - change it) | bcrypt hash | *Account › Change password* |
+| ③ | **Admin password** | admin → admin panel | Each person, at their first sign-in (the seeded `admin` / `ChangeMe-Immediately!` must be changed then too); other users are added in *Setup › Users* with a temporary password, shown once | bcrypt hash | *Account › Change password*; a forgotten one: another admin resets it in *Setup › Users* |
 | ④ | **`SECRETS_ENCRYPTION_KEY`** | never sent anywhere | You, once per deployment, in `.env` | Only in the environment | Don't: changing it means re-entering every ② |
 
 **Why two per system instead of one shared secret?** They protect
@@ -313,6 +313,7 @@ ticket-bridge/
 │   │   ├── inbox.py             # GET /api/v1/inbox, POST .../ack (pull systems collect their messages)
 │   │   ├── sync.py              # POST /api/v1/sync     (manual/on-demand outbox trigger)
 │   │   ├── auth.py              # POST /api/v1/auth/login, /logout, /change-password, GET /me
+│   │   ├── users.py             # /api/v1/users: add, reset password, deactivate/reactivate admins
 │   │   ├── systems.py           # CRUD /api/v1/systems  (configuration + topic subscriptions +
 │   │   │                        #   inbound API key lifecycle: .../api-keys)
 │   │   ├── topics.py            # CRUD /api/v1/topics   (ticket categories, e.g. INFRA/SPM/SALES)
@@ -346,7 +347,8 @@ ticket-bridge/
 │   ├── 009_overall_status_follows_latest_event.sql # backfills each conversation's status from its latest event
 │   ├── 010_pull_delivery_mode.sql          # systems that collect their messages instead of a webhook
 │   ├── 011_archive_and_delete_systems.sql  # archived_at; audit_log no longer blocks deleting a system
-│   └── 012_conversation_ref.sql            # readable conversation refs (PATIENT_ADMIN-1042)
+│   ├── 012_conversation_ref.sql            # readable conversation refs (PATIENT_ADMIN-1042)
+│   └── 013_user_management.sql             # must_change_password; seeded admin must replace its default
 ├── tests/
 │   ├── conftest.py              # real Postgres per test (Docker or TEST_DATABASE_URL), app client fixtures
 │   ├── helpers.py               # seeded keys/credentials, send_event(), query()
@@ -411,6 +413,7 @@ psql "postgresql://localhost/ticketbridge" -f migrations/009_overall_status_foll
 psql "postgresql://localhost/ticketbridge" -f migrations/010_pull_delivery_mode.sql
 psql "postgresql://localhost/ticketbridge" -f migrations/011_archive_and_delete_systems.sql
 psql "postgresql://localhost/ticketbridge" -f migrations/012_conversation_ref.sql
+psql "postgresql://localhost/ticketbridge" -f migrations/013_user_management.sql
 
 # 5. Configure environment variables
 cp .env.example .env
@@ -485,7 +488,11 @@ curl -i -c /tmp/cookies.txt -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username": "admin", "password": "ChangeMe-Immediately!"}'
 
-# 3. Same call now succeeds with the cookie
+# 3. Still on the default password: everything but /me and change-password is refused
+curl -i -b /tmp/cookies.txt http://localhost:8080/api/v1/systems   # expect 403 "Set a new password first."
+curl -i -b /tmp/cookies.txt -X POST http://localhost:8080/api/v1/auth/change-password \
+  -H "Content-Type: application/json" \
+  -d '{"current_password": "ChangeMe-Immediately!", "new_password": "<your new password>"}'   # expect 204
 curl -i -b /tmp/cookies.txt http://localhost:8080/api/v1/systems   # expect 200
 
 # 4. Log out and confirm access is revoked again
@@ -499,12 +506,12 @@ for i in 1 2 3 4 5; do
 done                                                                # expect 401 x5
 curl -i -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "ChangeMe-Immediately!"}'   # expect 429
+  -d '{"username": "admin", "password": "<your new password>"}'     # expect 429
 # (wait LOGIN_LOCKOUT_MINUTES, or clear it:
 #  DELETE FROM audit_log WHERE event_type = 'admin_login_failed' AND detail->>'username' = 'admin';)
 ```
 Or just open http://localhost:8080/ in a browser — it should redirect to
-`login.html`; after signing in, *Change password* and *Log out* are in
+`login.html`; the first sign-in asks for a new password, and after that *Change password* and *Log out* are in
 the account sheet (your name at the bottom of the sidebar, or the person
 icon on the Overview screen on a phone).
 
@@ -791,10 +798,12 @@ psql "postgresql://ticketbridge:PASSWORD@localhost:5432/ticketbridge" \
     -f migrations/011_archive_and_delete_systems.sql
 psql "postgresql://ticketbridge:PASSWORD@localhost:5432/ticketbridge" \
     -f migrations/012_conversation_ref.sql
+psql "postgresql://ticketbridge:PASSWORD@localhost:5432/ticketbridge" \
+    -f migrations/013_user_management.sql
 # (002_seed_example.sql is for development only - do not run in production.
 #  005_admin_authentication.sql, unlike 002, must run here too - it's the
-#  only way an admin account exists at all. Change its seeded password
-#  immediately after first login - see section 5.)
+#  only way an admin account exists at all. The first sign-in asks for a
+#  new password before anything else - see section 5.)
 ```
 
 ### 4.3. Secrets (Secret Manager)
@@ -968,7 +977,7 @@ option, would need new code in `dispatcher.py`).
 
 ## 5. Configuration frontend security
 
-The configuration (`/api/v1/systems`, `/api/v1/topics`) and audit
+The configuration (`/api/v1/systems`, `/api/v1/topics`, `/api/v1/users`) and audit
 (`/api/v1/conversations`, `/api/v1/deliveries`, `/api/v1/audit`) endpoints, and the static
 frontend's own data, require an **authenticated admin session** —
 implemented in-app (`app/api/auth.py`, `require_login` in
@@ -1003,10 +1012,28 @@ the source at nginx.
 - Username: `admin`
 - Password: `ChangeMe-Immediately!`
 
-**Change this password immediately after your first login** — it's a
-known value in git history (same as this project's other seeded dev
-credentials), via *Account › Change password* in the frontend or
-`POST /api/v1/auth/change-password`.
+It's a known value in git history, so it only works to choose a new one:
+since 0.18.0 (migration `013`), signing in with it opens a *Set a new
+password* sheet that can't be dismissed, and every admin endpoint
+answers `403 Set a new password first.` until it's done (`POST
+/api/v1/auth/change-password` does the same from a script). A deployment
+that already changed it isn't affected.
+
+**More users** (*Setup › Users*, `/api/v1/users` - CLAUDE.md Decision
+21): *Add user* takes a username and returns a **temporary password,
+shown once** - give it to the person privately; they choose their own
+at their first sign-in, the same way. Everyone is a full admin, including
+over other users; the audit log records who added, reset or deactivated
+whom. From a user's sheet:
+- *Reset password* - for a forgotten password or a lockout: signs them
+  out everywhere and gives them a new temporary one (it also lifts the
+  failed-login lockout for that username).
+- *Deactivate* - signs them out and refuses their sign-in from then on;
+  *Reactivate* undoes it, with the password they had. Users are never
+  deleted, so their history in the audit log keeps a name.
+
+You can't reset or deactivate yourself there (use *Account › Change
+password*), and the last active user can't be deactivated.
 
 `POST /api/v1/events` (called by external systems) is **not** covered by
 admin sessions — it keeps its own per-system API key (credential ① in

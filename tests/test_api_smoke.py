@@ -22,4 +22,4 @@ async def test_frontend_is_served_and_always_revalidated(client):
 
 async def test_seeded_admin_can_log_in(admin):
     resp = await admin.get("/api/v1/auth/me")
-    assert resp.json() == {"username": "admin"}
+    assert resp.json() == {"username": "admin", "must_change_password": False}

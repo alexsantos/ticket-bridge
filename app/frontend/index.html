@@ -17,15 +17,17 @@
         receipt per destination (retry failed ones from there).
       - #/deliveries: every message sent or waiting to be sent; open one
         for its exact payload, select failed ones to retry.
-      - #/setup/systems, #/setup/topics: configuration. A system's sheet
+      - #/setup/systems, #/setup/topics, #/setup/users: configuration. A system's sheet
         also holds its inbound API keys (generate with a one-time reveal,
-        revoke) - see #sheet-api-key-reveal in app.js.
+        revoke) - see #sheet-api-key-reveal in app.js. Users get the same
+        one-time reveal for their temporary password (CLAUDE.md Decision 21).
       - #/activity: the audit log, in plain language.
 
     Requires an authenticated admin session - app.js's start() redirects
     to login.html on a 401 from GET api/v1/auth/me. The account sheet has
     "Change password" and "Log out" (see app/api/auth.py, CLAUDE.md
-    Decision 11).
+    Decision 11). A user still on a temporary password gets the change
+    password sheet first, with no way to dismiss it (Decision 21).
 -->
 <html lang="en">
 <head>
@@ -236,6 +238,7 @@
                     <nav class="segmented" aria-label="Setup sections">
                         <a href="#/setup/systems" data-value="systems">Systems</a>
                         <a href="#/setup/topics" data-value="topics">Topics</a>
+                        <a href="#/setup/users" data-value="users">Users</a>
                     </nav>
                 </div>
                 <div id="setup-systems">
@@ -246,6 +249,11 @@
                 <div id="setup-topics" hidden>
                     <div class="list" id="list-topics"></div>
                     <p class="group-footer">A topic is a kind of work, like Infrastructure or Patient admin. Every conversation belongs to one, and goes to every system subscribed to it.</p>
+                </div>
+                <div id="setup-users" hidden>
+                    <div class="list" id="list-users"></div>
+                    <div class="load-more-row"><button type="button" class="text-btn" id="btn-toggle-deactivated" hidden></button></div>
+                    <p class="group-footer">People who can sign in to this console. Everyone has the same rights. A new user gets a temporary password, shown once, and chooses their own when they first sign in.</p>
                 </div>
             </section>
 
@@ -458,29 +466,81 @@
         </div>
     </dialog>
 
-    <!-- One-time API key reveal: the plaintext exists only in this response -->
+    <!-- One-time reveal of a secret that exists only in the response that created it:
+         an inbound API key, or a user's temporary password (app.js openReveal) -->
     <dialog class="sheet" id="sheet-api-key-reveal" aria-labelledby="sheet-api-key-title">
         <div class="sheet-frame">
             <header class="sheet-bar">
                 <span></span>
-                <h2 id="sheet-api-key-title">New key</h2>
+                <h2 id="sheet-api-key-title"><span id="reveal-heading">New key</span></h2>
                 <button type="button" class="text-btn text-btn-strong" id="btn-close-api-key-reveal">Done</button>
             </header>
             <div class="sheet-body">
                 <div class="reveal-hero">
-                    <span class="hero-icon hero-icon-blue"><svg class="icon"><use href="#i-key"/></svg></span>
-                    <p class="reveal-title">Copy this key now</p>
-                    <p class="reveal-text">It won't be shown again. Send it to the system's team. If it's lost, generate a new one and revoke this one.</p>
+                    <span class="hero-icon hero-icon-blue"><svg class="icon"><use id="reveal-icon" href="#i-key"/></svg></span>
+                    <p class="reveal-title" id="reveal-title">Copy this key now</p>
+                    <p class="reveal-text" id="reveal-text">It won't be shown again. Send it to the system's team. If it's lost, generate a new one and revoke this one.</p>
                 </div>
                 <div class="list form-list">
                     <label class="form-row form-row-stacked">
-                        <span class="visually-hidden">API key</span>
+                        <span class="visually-hidden" id="reveal-field-label">API key</span>
                         <input type="text" id="api-key-reveal-value" readonly class="mono">
                     </label>
                     <button type="button" class="list-button" id="btn-copy-api-key">
-                        <svg class="icon"><use href="#i-copy"/></svg>Copy key
+                        <svg class="icon"><use href="#i-copy"/></svg><span id="reveal-copy-label">Copy key</span>
                     </button>
                 </div>
+            </div>
+        </div>
+    </dialog>
+
+    <!-- New user -->
+    <dialog class="sheet" id="sheet-user-new" aria-labelledby="sheet-user-new-title">
+        <form id="form-user-new" novalidate>
+            <header class="sheet-bar">
+                <button type="button" class="text-btn" data-close>Cancel</button>
+                <h2 id="sheet-user-new-title">New user</h2>
+                <button type="submit" class="text-btn text-btn-strong">Add</button>
+            </header>
+            <div class="sheet-body">
+                <p class="form-error" id="user-new-error" role="alert" hidden></p>
+                <section class="group">
+                    <div class="list form-list">
+                        <label class="form-row">
+                            <span class="form-label">Username</span>
+                            <input type="text" name="username" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="maria.silva">
+                        </label>
+                    </div>
+                    <p class="group-footer">Lowercase letters, digits, dots, dashes or underscores, at least 3 characters. You'll get a temporary password to give them.</p>
+                </section>
+            </div>
+        </form>
+    </dialog>
+
+    <!-- A user: reset password, deactivate / reactivate -->
+    <dialog class="sheet" id="sheet-user" aria-labelledby="sheet-user-title">
+        <div class="sheet-frame">
+            <header class="sheet-bar">
+                <span></span>
+                <h2 id="sheet-user-title">User</h2>
+                <button type="button" class="text-btn text-btn-strong" data-close>Done</button>
+            </header>
+            <div class="sheet-body">
+                <div class="reveal-hero">
+                    <span class="avatar avatar-large" aria-hidden="true"><svg class="icon"><use href="#i-person"/></svg></span>
+                    <p class="reveal-title" id="user-sheet-username"></p>
+                    <p class="reveal-text" id="user-sheet-status"></p>
+                </div>
+                <div class="list" id="user-sheet-actions">
+                    <button type="button" class="list-button" id="btn-reset-user-password">
+                        <svg class="icon"><use href="#i-key"/></svg>Reset password
+                    </button>
+                </div>
+                <div class="list" id="user-sheet-retire">
+                    <button type="button" class="list-button list-button-destructive" id="btn-deactivate-user">Deactivate</button>
+                    <button type="button" class="list-button" id="btn-reactivate-user">Reactivate</button>
+                </div>
+                <p class="group-footer" id="user-sheet-footer"></p>
             </div>
         </div>
     </dialog>
@@ -515,16 +575,21 @@
     <dialog class="sheet" id="sheet-change-password" aria-labelledby="sheet-password-title">
         <form id="form-change-password" novalidate>
             <header class="sheet-bar">
-                <button type="button" class="text-btn" data-close>Cancel</button>
+                <button type="button" class="text-btn" id="btn-cancel-change-password" data-close>Cancel</button>
                 <h2 id="sheet-password-title">Change password</h2>
                 <button type="submit" class="text-btn text-btn-strong">Change</button>
             </header>
             <div class="sheet-body">
+                <div class="reveal-hero" id="change-password-required" hidden>
+                    <span class="hero-icon hero-icon-orange"><svg class="icon"><use href="#i-lock"/></svg></span>
+                    <p class="reveal-title">Choose your own password</p>
+                    <p class="reveal-text">You signed in with a temporary password. Replace it to start using the console.</p>
+                </div>
                 <p class="form-error" id="change-password-error" role="alert" hidden></p>
                 <section class="group">
                     <div class="list form-list">
                         <label class="form-row">
-                            <span class="form-label">Current</span>
+                            <span class="form-label" id="change-password-current-label">Current</span>
                             <input type="password" name="current_password" required autocomplete="current-password">
                         </label>
                     </div>

@@ -30,19 +30,25 @@ admin_login() {
     fi
   fi
 
-  local headers status
+  local headers body status
   headers=$(mktemp)
+  body=$(mktemp)
   # Password goes through the environment and stdin, never argv, so it
   # doesn't show up in `ps`.
   status=$(ADMIN_USERNAME="$username" ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 -c \
       'import json, os; print(json.dumps({"username": os.environ["ADMIN_USERNAME"], "password": os.environ["ADMIN_PASSWORD"]}))' \
-    | curl -s -o /dev/null -D "$headers" -w '%{http_code}' -X POST "$BASE_URL/api/v1/auth/login" \
+    | curl -s -o "$body" -D "$headers" -w '%{http_code}' -X POST "$BASE_URL/api/v1/auth/login" \
         -H "Content-Type: application/json" --data @-)
   # `|| true`: a failed login has no Set-Cookie, and under the callers'
   # `set -euo pipefail` grep's non-zero exit would otherwise abort here,
   # before the status check below can say why.
   ADMIN_COOKIE=$(grep -i '^set-cookie:' "$headers" | head -n1 | sed -E 's/^[^:]+:[[:space:]]*([^;]+).*/\1/' | tr -d '\r' || true)
-  rm -f "$headers"
+  # A temporary password (or the seeded admin's default, since 0.18.0 -
+  # CLAUDE.md Decision 21) signs in, but every admin endpoint answers 403
+  # until it's replaced - say so here instead of failing later.
+  local must_change
+  must_change=$(grep -c '"must_change_password":true' "$body" || true)
+  rm -f "$headers" "$body"
 
   case "$status" in
     200) ;;
@@ -50,6 +56,11 @@ admin_login() {
     429) echo "Admin login throttled after too many failed attempts - wait LOGIN_LOCKOUT_MINUTES and retry." >&2; exit 1 ;;
     *)   echo "Admin login failed: HTTP $status from $BASE_URL/api/v1/auth/login." >&2; exit 1 ;;
   esac
+  if [ "$must_change" != "0" ]; then
+    echo "'$username' still has a temporary password. Sign in at $BASE_URL/ once and choose a new" >&2
+    echo "one, then run this again with ADMIN_PASSWORD set to it." >&2
+    exit 1
+  fi
   if [ -z "$ADMIN_COOKIE" ]; then
     echo "Admin login returned 200 but no session cookie." >&2
     exit 1
