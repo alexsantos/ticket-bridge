@@ -864,6 +864,47 @@ email (there's no mail sending in this project - another admin resets
 it), no expiry of an unused temporary password, no hard delete, no
 roles.
 
+## Decision 22 — High availability: several stateless instances, one shared Cloud SQL
+
+**Problem closed**: production needs to survive losing a VM, and the
+only deployment files assumed one host - `docker-compose.yml` bundles its
+own Postgres, so the same file on two VMs gives two separate bridges.
+
+**Decision made** (0.19.0, `docker-compose.ha.yml`, README.md section 3.7):
+active-active app instances behind a load balancer, all on one Cloud SQL
+for PostgreSQL instance made highly available by Cloud SQL itself
+(`--availability-type=REGIONAL`). Nothing new in the app coordinates
+instances, because nothing needed to:
+
+- **Already instance-safe**: sessions and the login lockout are in the
+  database (Decision 11); the outbox's `FOR UPDATE SKIP LOCKED` holds the
+  rows a sync is delivering until it records the result, so every
+  instance's scheduler can stay on (Decision 2's update) - no leader
+  election, no "scheduler on one VM only" setting to get wrong.
+- **The database is the shared piece, and its HA is bought, not built.**
+  Cloud SQL's regional failover over Patroni or replicas on the VMs:
+  nothing to operate, and the connection name survives a failover.
+- **Cloud SQL Auth Proxy as a sidecar**, not a direct connection string:
+  IAM-authorised and encrypted with no certificates to manage, the same
+  tool section 4.2 already uses for migrations. Configured through its
+  `CSQL_PROXY_*` environment variables so `.env` stays the one file per
+  deployment.
+- **`GET /ready`** checks the database (`SELECT 1`, 3-second limit) and
+  answers 503 when it can't; `/health` stays a pure liveness check. A load
+  balancer probing `/health` would keep routing to an instance that can
+  only answer with errors.
+- **The pool tests a connection before handing it out**
+  (`check=AsyncConnectionPool.check_connection`), so connections broken
+  by a failover or a proxy restart are replaced instead of failing one
+  request each.
+
+**Consciously accepted**: deliveries stay at-least-once (a VM dying
+between a destination's 2xx and the `sent` update resends it, exactly as
+a single-instance crash would). Pull-mode inboxes still have no leases
+(Decision 18), so each pull system should poll from one place. Migrations
+are applied once, by hand, not by the app at startup - two instances
+racing to migrate is a problem this avoids by not having it.
+
 ## What this skeleton assumes and leaves undecided
 
 - **Field-conflict reconciliation** (who "wins" when both systems write the
