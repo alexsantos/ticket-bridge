@@ -95,6 +95,11 @@ def template_database(postgres_server_url):
     with psycopg.connect(_with_database(postgres_server_url, TEMPLATE_DB), autocommit=True) as conn:
         for migration in MIGRATIONS:
             conn.execute(migration.read_text())
+        # 013 makes the seeded admin replace its default password before
+        # anything else works (Decision 21). Most tests just need a working
+        # admin, so start them from one that already did; the tests about
+        # temporary passwords set the flag themselves.
+        conn.execute("UPDATE users SET must_change_password = FALSE")
     return TEMPLATE_DB
 
 

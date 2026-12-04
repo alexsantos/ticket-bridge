@@ -42,11 +42,42 @@ class LoginRequest(BaseModel):
 
 class UserOut(BaseModel):
     username: str
+    must_change_password: bool = Field(
+        default=False,
+        description="True while the user still has a temporary password - every admin "
+                    "endpoint answers 403 until they set their own (CLAUDE.md Decision 21).",
+    )
 
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(max_length=72)
     new_password: str = Field(min_length=8, max_length=72)
+
+
+# ---------------------------------------------------------------------------
+# Admin user management (/api/v1/users, CLAUDE.md Decision 21)
+# ---------------------------------------------------------------------------
+class UserCreate(BaseModel):
+    username: str = Field(
+        pattern=r"^[a-z0-9][a-z0-9._-]{2,63}$",
+        description="3-64 characters: lowercase letters, digits, '.', '_' or '-'; "
+                    "starts with a letter or digit.",
+    )
+
+
+class UserAdminOut(BaseModel):
+    username: str
+    active: bool
+    must_change_password: bool
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+class TemporaryPasswordOut(BaseModel):
+    username: str
+    temporary_password: str = Field(
+        description="Shown only in this response. The user must replace it at their next sign-in.",
+    )
 
 
 # ---------------------------------------------------------------------------

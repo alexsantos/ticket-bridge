@@ -18,7 +18,7 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from app.config import get_settings
 from app.database import get_connection
 from app.schemas import ChangePasswordRequest, LoginRequest, UserOut
-from app.security import generate_session_token, hash_key, hash_password, require_login, verify_password
+from app.security import generate_session_token, hash_key, hash_password, require_session, verify_password
 from app.services.audit_service import record_audit
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
@@ -28,8 +28,10 @@ async def _recent_failed_logins(conn, username: str) -> int:
     """
     Counts failed logins for `username` within the lockout window, ignoring
     any before its most recent successful login (a success resets the
-    count). Backed by audit_log rather than a dedicated table - failures
-    are already worth auditing, and the volume is tiny.
+    count), and before an admin last reset its password (CLAUDE.md
+    Decision 21 - a reset is how a locked-out user gets back in). Backed
+    by audit_log rather than a dedicated table - failures are already
+    worth auditing, and the volume is tiny.
     """
     settings = get_settings()
     async with conn.cursor() as cur:
@@ -42,7 +44,8 @@ async def _recent_failed_logins(conn, username: str) -> int:
                   now() - make_interval(mins => %(mins)s),
                   COALESCE(
                       (SELECT max(created_at) FROM audit_log
-                       WHERE event_type = 'admin_login' AND detail->>'username' = %(u)s),
+                       WHERE event_type IN ('admin_login', 'admin_password_reset')
+                         AND detail->>'username' = %(u)s),
                       '-infinity'
                   )
               )
@@ -69,7 +72,8 @@ async def login(payload: LoginRequest, response: Response) -> UserOut:
 
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT id, password_hash FROM users WHERE username = %(username)s AND active = TRUE",
+                "SELECT id, password_hash, must_change_password FROM users "
+                "WHERE username = %(username)s AND active = TRUE",
                 {"username": payload.username},
             )
             row = await cur.fetchone()
@@ -105,7 +109,7 @@ async def login(payload: LoginRequest, response: Response) -> UserOut:
         path="/",
         max_age=settings.session_lifetime_hours * 3600,
     )
-    return UserOut(username=payload.username)
+    return UserOut(username=payload.username, must_change_password=row["must_change_password"])
 
 
 @router.post("/logout", status_code=204)
@@ -134,15 +138,18 @@ async def logout(
 
 
 @router.get("/me", response_model=UserOut)
-async def me(username: str = Depends(require_login)) -> UserOut:
-    """Used by the frontend on page load to decide whether to redirect to login.html."""
-    return UserOut(username=username)
+async def me(session: dict = Depends(require_session)) -> UserOut:
+    """
+    Used by the frontend on page load to decide whether to redirect to
+    login.html, or to ask for a new password first (must_change_password).
+    """
+    return UserOut(**session)
 
 
 @router.post("/change-password", status_code=204)
 async def change_password(
     payload: ChangePasswordRequest,
-    username: str = Depends(require_login),
+    session: dict = Depends(require_session),
     session_token: str = Cookie(alias=get_settings().session_cookie_name),
 ) -> None:
     """
@@ -152,7 +159,17 @@ async def change_password(
 
     A wrong current password is a 400, not a 401: the session itself is
     fine, and app.js treats any 401 as "session expired, go to login".
+
+    Also how a user replaces a temporary password (CLAUDE.md Decision 21),
+    so it's reachable with must_change_password set, and clears it. The
+    new password must differ from the current one - otherwise a
+    temporary password could simply be kept.
     """
+    username = session["username"]
+    if payload.new_password == payload.current_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Choose a password different from the current one."
+        )
     async with get_connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute("SELECT id, password_hash FROM users WHERE username = %(u)s", {"u": username})
@@ -164,7 +181,7 @@ async def change_password(
         async with conn.transaction():
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "UPDATE users SET password_hash = %(h)s WHERE id = %(id)s",
+                    "UPDATE users SET password_hash = %(h)s, must_change_password = FALSE WHERE id = %(id)s",
                     {"h": hash_password(payload.new_password), "id": row["id"]},
                 )
                 await cur.execute(

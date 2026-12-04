@@ -9,14 +9,16 @@
  *   #/overview                      what needs attention + setup checklist
  *   #/conversations[/<id>]          list, and one conversation as a thread
  *   #/deliveries?status=&to=        outbox entries; payload sheet; retry
- *   #/setup/systems | /setup/topics configuration (sheets for editing)
+ *   #/setup/systems | /topics | /users  configuration (sheets for editing)
  *   #/activity?system=&conversation= the audit log in plain language
  *
  * Every admin endpoint needs a session (an httpOnly cookie - see
  * app/api/auth.py). Any 401 - on load (start() calls GET api/v1/auth/me)
  * or mid-session, once the session expires or is revoked - redirects to
  * login.html, via the fetch() wrapper below. See README.md,
- * "Configuration frontend security".
+ * "Configuration frontend security". A user still on a temporary password
+ * gets 403 from every admin endpoint until they choose their own; start()
+ * opens the change password sheet first, undismissable (Decision 21).
  *
  * Security rule for this file: every value interpolated into an innerHTML
  * template goes through escapeHtml() - subjects, refs, metadata, errors
@@ -48,6 +50,8 @@ const state = {
     topicsByCode: new Map(),
     failedCount: 0,
     failedMore: false,
+    username: "",
+    users: [],
 };
 
 const CONVERSATION_STATUS = {
@@ -370,7 +374,7 @@ async function router() {
         currentRender = () => renderDeliveries(params);
     } else if (section === "setup") {
         showView("view-setup", "setup");
-        currentRender = () => renderSetup(sub === "topics" ? "topics" : "systems");
+        currentRender = () => renderSetup(["topics", "users"].includes(sub) ? sub : "systems");
     } else if (section === "activity") {
         showView("view-activity", "activity");
         currentRender = () => renderActivity(params);
@@ -1064,14 +1068,17 @@ function renderSetup(tab) {
     });
     $("setup-systems").hidden = tab !== "systems";
     $("setup-topics").hidden = tab !== "topics";
-    $("btn-setup-add-label").textContent = tab === "systems" ? "Add system" : "Add topic";
+    $("setup-users").hidden = tab !== "users";
+    $("btn-setup-add-label").textContent = { systems: "Add system", topics: "Add topic", users: "Add user" }[tab];
     if (tab === "systems") drawSystems();
-    else drawTopics();
+    else if (tab === "topics") drawTopics();
+    else return loadUsers();
 }
 
 $("btn-setup-add").addEventListener("click", () => {
     if (setupTab === "systems") openSystemSheet(null);
-    else openTopicSheet(null);
+    else if (setupTab === "topics") openTopicSheet(null);
+    else openNewUserSheet();
 });
 
 let showArchived = false;
@@ -1415,18 +1422,52 @@ $("btn-generate-api-key").addEventListener("click", (e) => busy(e.currentTarget,
     openApiKeyReveal(result.data.api_key);
 }));
 
-// One-time reveal: the plaintext key exists only in that response. The
-// field is cleared on close so it doesn't linger in the DOM.
-function openApiKeyReveal(plaintextKey) {
+// One-time reveal: the plaintext (an API key, or a user's temporary
+// password) exists only in the response that created it. The field is
+// cleared on close so it doesn't linger in the DOM.
+const REVEAL_KINDS = {
+    key: {
+        heading: "New key",
+        icon: "i-key",
+        title: "Copy this key now",
+        text: "It won't be shown again. Send it to the system's team. If it's lost, generate a new one and revoke this one.",
+        fieldLabel: "API key",
+        copyLabel: "Copy key",
+        copied: "Key copied",
+    },
+    password: {
+        heading: "Temporary password",
+        icon: "i-lock",
+        title: "Copy this password now",
+        text: "It won't be shown again. Give it to them privately - they'll choose their own password when they sign in.",
+        fieldLabel: "Temporary password",
+        copyLabel: "Copy password",
+        copied: "Password copied",
+    },
+};
+let revealCopiedText = REVEAL_KINDS.key.copied;
+
+function openReveal(kind, plaintext, title) {
+    const copy = REVEAL_KINDS[kind];
+    $("reveal-heading").textContent = copy.heading;
+    $("reveal-icon").setAttribute("href", `#${copy.icon}`);
+    $("reveal-title").textContent = title ?? copy.title;
+    $("reveal-text").textContent = copy.text;
+    $("reveal-field-label").textContent = copy.fieldLabel;
+    $("reveal-copy-label").textContent = copy.copyLabel;
+    revealCopiedText = copy.copied;
     const field = $("api-key-reveal-value");
-    field.value = plaintextKey;
+    field.value = plaintext;
     $("sheet-api-key-reveal").showModal();
     field.focus();
     field.select();
 }
+function openApiKeyReveal(plaintextKey) {
+    openReveal("key", plaintextKey);
+}
 $("btn-copy-api-key").addEventListener("click", () => {
     $("api-key-reveal-value").select();
-    copyText($("api-key-reveal-value").value, "Key copied");
+    copyText($("api-key-reveal-value").value, revealCopiedText);
 });
 function closeApiKeyReveal() {
     $("api-key-reveal-value").value = "";
@@ -1434,6 +1475,143 @@ function closeApiKeyReveal() {
 }
 $("btn-close-api-key-reveal").addEventListener("click", closeApiKeyReveal);
 $("sheet-api-key-reveal").addEventListener("close", () => { $("api-key-reveal-value").value = ""; });
+
+// ---- Users (Setup › Users, CLAUDE.md Decision 21) --------------------------------
+let showDeactivated = false;
+let userBeingViewed = null;
+
+async function loadUsers() {
+    const result = await api("users");
+    if (!result.ok) {
+        toast(errorText(result, "Couldn't load users"), "error");
+        return;
+    }
+    state.users = result.data;
+    drawUsers();
+}
+
+$("btn-toggle-deactivated").addEventListener("click", () => {
+    showDeactivated = !showDeactivated;
+    drawUsers();
+});
+
+function userStatusText(u) {
+    if (!u.active) return "Deactivated";
+    if (u.must_change_password) return "Needs to choose a new password";
+    return u.last_login_at ? `Last signed in ${formatRelative(u.last_login_at)}` : "Hasn't signed in yet";
+}
+
+function drawUsers() {
+    const list = $("list-users");
+    clearEmpty(list);
+    const deactivated = state.users.filter((u) => !u.active).length;
+    const toggle = $("btn-toggle-deactivated");
+    toggle.hidden = deactivated === 0;
+    toggle.textContent = showDeactivated ? "Hide deactivated" : `Show deactivated (${deactivated})`;
+    const shown = showDeactivated ? state.users : state.users.filter((u) => u.active);
+    list.innerHTML = shown.map((u) => {
+        const me = u.username === state.username;
+        const pills = [
+            me ? `<span class="pill pill-blue">You</span>` : "",
+            !u.active ? `<span class="pill">Deactivated</span>` : "",
+            u.active && u.must_change_password ? `<span class="pill pill-orange">Temporary password</span>` : "",
+        ].join("");
+        return `
+            <button type="button" class="row has-leading ${u.active ? "" : "is-archived"}" data-user="${escapeHtml(u.username)}">
+                ${avatar(u.username, u.username)}
+                <span class="row-main">
+                    <span class="row-title">${escapeHtml(u.username)}</span>
+                    <span class="row-subtitle">${escapeHtml(userStatusText(u))}</span>
+                    ${pills ? `<span class="row-meta">${pills}</span>` : ""}
+                </span>
+                <span class="row-trailing">${CHEVRON}</span>
+            </button>`;
+    }).join("");
+    list.querySelectorAll("[data-user]").forEach((row) => {
+        row.addEventListener("click", () => openUserSheet(state.users.find((u) => u.username === row.dataset.user)));
+    });
+}
+
+const newUserForm = $("form-user-new");
+function openNewUserSheet() {
+    newUserForm.reset();
+    $("user-new-error").hidden = true;
+    openSheet("sheet-user-new");
+    newUserForm.username.focus();
+}
+
+newUserForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errorEl = $("user-new-error");
+    errorEl.hidden = true;
+    const fail = (text) => { errorEl.textContent = text; errorEl.hidden = false; };
+    const username = newUserForm.username.value.trim();
+    if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(username)) {
+        return fail("Use 3 to 64 lowercase letters, digits, dots, dashes or underscores, starting with a letter or digit.");
+    }
+    const result = await busy(newUserForm.querySelector("[type=submit]"), () => api("users", { json: { username } }));
+    if (!result.ok) return fail(errorText(result, "Couldn't add the user"));
+    $("sheet-user-new").close();
+    toast(`${username} added`);
+    await loadUsers();
+    openReveal("password", result.data.temporary_password, `Copy ${username}'s temporary password`);
+});
+
+function openUserSheet(user) {
+    userBeingViewed = user;
+    const me = user.username === state.username;
+    $("sheet-user-title").textContent = user.username;
+    $("user-sheet-username").textContent = user.username;
+    $("user-sheet-status").textContent = userStatusText(user);
+    $("user-sheet-actions").hidden = me || !user.active;
+    $("user-sheet-retire").hidden = me;
+    $("btn-deactivate-user").hidden = !user.active;
+    $("btn-reactivate-user").hidden = user.active;
+    $("user-sheet-footer").textContent = me
+        ? "This is you. Change your own password from Account."
+        : user.active
+            ? "Resetting the password signs them out and gives them a temporary one. Deactivating signs them out and stops them signing in; their history stays."
+            : "Reactivating lets them sign in again with the password they had. Reset it too if they shouldn't.";
+    openSheet("sheet-user");
+}
+
+async function userAction(action) {
+    const user = userBeingViewed;
+    const copy = {
+        "reset-password": {
+            title: `Reset ${user.username}'s password?`,
+            message: "They're signed out, and their current password stops working. You'll get a temporary one to give them.",
+            confirmLabel: "Reset",
+            destructive: false,
+            done: "Password reset",
+        },
+        deactivate: {
+            title: `Deactivate ${user.username}?`,
+            message: "They're signed out and can't sign in again until someone reactivates them.",
+            confirmLabel: "Deactivate",
+            destructive: true,
+            done: `${user.username} deactivated`,
+        },
+        reactivate: { done: `${user.username} reactivated` },
+    }[action];
+    if (copy.title && !(await confirmAlert(copy))) return;
+
+    const result = await api(`users/${encodeURIComponent(user.username)}/${action}`, { method: "POST" });
+    if (!result.ok) {
+        toast(errorText(result, "Couldn't change the user"), "error");
+        return;
+    }
+    $("sheet-user").close();
+    toast(copy.done);
+    await loadUsers();
+    if (action === "reset-password") {
+        openReveal("password", result.data.temporary_password, `Copy ${user.username}'s temporary password`);
+    }
+}
+
+$("btn-reset-user-password").addEventListener("click", () => userAction("reset-password"));
+$("btn-deactivate-user").addEventListener("click", () => userAction("deactivate"));
+$("btn-reactivate-user").addEventListener("click", () => userAction("reactivate"));
 
 // ---- Topic sheet --------------------------------------------------------------
 const topicForm = $("form-topic");
@@ -1538,6 +1716,10 @@ function describeActivity(r) {
         admin_login: { tile: "tile-gray", icon: "i-person", title: `${d.username ?? "Someone"} signed in`, sub: "" },
         admin_login_failed: { tile: "tile-red", icon: "i-lock", title: `Failed sign-in as ${d.username ?? "unknown"}`, sub: "" },
         admin_password_changed: { tile: "tile-gray", icon: "i-lock", title: `${d.username ?? "Someone"} changed their password`, sub: "" },
+        admin_user_created: { tile: "tile-gray", icon: "i-person", title: `${d.username ?? "A user"} added`, sub: d.by ? `By ${d.by}` : "" },
+        admin_password_reset: { tile: "tile-orange", icon: "i-lock", title: `Password reset for ${d.username ?? "a user"}`, sub: d.by ? `By ${d.by}` : "" },
+        admin_user_deactivated: { tile: "tile-gray", icon: "i-person", title: `${d.username ?? "A user"} deactivated`, sub: d.by ? `By ${d.by}` : "" },
+        admin_user_reactivated: { tile: "tile-gray", icon: "i-person", title: `${d.username ?? "A user"} reactivated`, sub: d.by ? `By ${d.by}` : "" },
     };
     return types[r.event_type] ?? { tile: "tile-gray", icon: "i-activity", title: r.event_type.replaceAll("_", " "), sub: "" };
 }
@@ -1659,12 +1841,33 @@ $("btn-logout").addEventListener("click", async () => {
 });
 
 const passwordForm = $("form-change-password");
-$("btn-change-password").addEventListener("click", () => {
-    $("sheet-account").close();
+let passwordChangeRequired = false;
+
+// `required`: the user signed in with a temporary password, and every admin
+// endpoint answers 403 until they replace it - so no Cancel and no Escape.
+function openChangePassword(required = false) {
+    passwordChangeRequired = required;
     passwordForm.reset();
     $("change-password-error").hidden = true;
+    $("change-password-required").hidden = !required;
+    // visibility, not hidden: the sheet bar is three columns, so the title stays centred.
+    $("btn-cancel-change-password").style.visibility = required ? "hidden" : "";
+    $("sheet-password-title").textContent = required ? "Set a new password" : "Change password";
+    $("change-password-current-label").textContent = required ? "Temporary" : "Current";
     openSheet("sheet-change-password");
     passwordForm.current_password.focus();
+}
+// Chrome only honours preventDefault() on `cancel` after a user gesture, so
+// Escape can still close the dialog - reopen it while the change is required.
+$("sheet-change-password").addEventListener("cancel", (e) => {
+    if (passwordChangeRequired) e.preventDefault();
+});
+$("sheet-change-password").addEventListener("close", (e) => {
+    if (passwordChangeRequired) e.currentTarget.showModal();
+});
+$("btn-change-password").addEventListener("click", () => {
+    $("sheet-account").close();
+    openChangePassword();
 });
 
 passwordForm.addEventListener("submit", async (e) => {
@@ -1674,14 +1877,20 @@ passwordForm.addEventListener("submit", async (e) => {
     errorEl.hidden = true;
     const fail = (text) => { errorEl.textContent = text; errorEl.hidden = false; };
 
-    if (!data.get("current_password")) return fail("Enter your current password.");
+    if (!data.get("current_password")) {
+        return fail(passwordChangeRequired ? "Enter the temporary password you signed in with." : "Enter your current password.");
+    }
     if ((data.get("new_password") ?? "").length < 8) return fail("The new password needs at least 8 characters.");
     if (data.get("new_password") !== data.get("new_password_confirm")) return fail("The new passwords don't match.");
 
     const result = await busy(passwordForm.querySelector("[type=submit]"), () => api("auth/change-password", {
         json: { current_password: data.get("current_password"), new_password: data.get("new_password") },
     }));
-    if (!result.ok) return fail("The current password is incorrect.");
+    if (!result.ok) return fail(errorText(result, "Couldn't change the password"));
+    if (passwordChangeRequired) {
+        window.location.reload(); // start() again, now with a usable session
+        return;
+    }
     $("sheet-change-password").close();
     toast("Password changed");
 });
@@ -1691,8 +1900,14 @@ passwordForm.addEventListener("submit", async (e) => {
 // ---------------------------------------------------------------------------
 (async function start() {
     const me = await api("auth/me"); // 401 -> redirect, see fetch wrapper
-    $("current-username").textContent = me.data?.username ?? "";
-    $("account-username").textContent = me.data?.username ?? "";
+    state.username = me.data?.username ?? "";
+    $("current-username").textContent = state.username;
+    $("account-username").textContent = state.username;
+    if (me.data?.must_change_password) {
+        // Nothing else would load (403) - ask for a password first.
+        openChangePassword(true);
+        return;
+    }
 
     try {
         await nativeFetch("health").then((r) => r.json());
