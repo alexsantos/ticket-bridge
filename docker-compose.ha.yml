@@ -17,38 +17,46 @@
 # instance's scheduler can run - the outbox's FOR UPDATE SKIP LOCKED never
 # lets two of them deliver the same message.
 #
-# `cloud-sql-proxy` connects to the instance over an encrypted,
-# IAM-authorised channel, and `app` reaches it as cloud-sql-proxy:5432 -
-# so in .env:
-#   DATABASE_URL=postgresql://ticketbridge:PASSWORD@cloud-sql-proxy:5432/ticketbridge
-#   CLOUD_SQL_INSTANCE=PROJECT_ID:REGION:INSTANCE
-#   CLOUD_SQL_PRIVATE_IP=false   # true if the VMs reach the instance over its private IP
-# The proxy authenticates as the VM's service account (on a Compute Engine
-# VM, from the metadata server), which needs the Cloud SQL Client role.
-# For a VM outside GCP, see README.md section 3.7 for a key file.
+# Two ways to reach the database - pick one in .env:
+#
+#   Directly, by the instance's private IP (the VMs are in its VPC):
+#     DATABASE_URL=postgresql://ticketbridge:PASSWORD@10.x.x.x:5432/ticketbridge
+#   Only `app` runs.
+#
+#   Through the Cloud SQL Auth Proxy (IAM-authorised and encrypted; needed
+#   when the VMs can't reach a private IP):
+#     COMPOSE_PROFILES=cloud-sql-proxy
+#     CLOUD_SQL_INSTANCE=PROJECT_ID:REGION:INSTANCE
+#     CLOUD_SQL_PRIVATE_IP=false   # true to have the proxy use the private IP
+#     DATABASE_URL=postgresql://ticketbridge:PASSWORD@cloud-sql-proxy:5432/ticketbridge
+#   The proxy authenticates as the VM's service account (on a Compute
+#   Engine VM, from the metadata server), which needs the Cloud SQL Client
+#   role. For a VM outside GCP, see README.md section 3.7 for a key file.
 #
 # Migrations are not applied by this file. Run them once, against the
-# shared database, from one machine (README.md section 4.2).
+# shared database, from one machine (README.md section 3.7, step 4).
 
 services:
-  cloud-sql-proxy:
-    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.1
-    restart: unless-stopped
-    environment:
-      CSQL_PROXY_INSTANCE_CONNECTION_NAME: ${CLOUD_SQL_INSTANCE:?set CLOUD_SQL_INSTANCE in .env}
-      CSQL_PROXY_PRIVATE_IP: ${CLOUD_SQL_PRIVATE_IP:-false}
-      # Listen on the compose network (default is 127.0.0.1 inside the
-      # container, which `app` can't reach). No host port is published.
-      CSQL_PROXY_ADDRESS: 0.0.0.0
-      CSQL_PROXY_PORT: "5432"
-
   app:
     # Pin to a release tag - every VM must run the same version.
-    image: ghcr.io/alexsantos/ticket-bridge:${TICKET_BRIDGE_VERSION:?set TICKET_BRIDGE_VERSION in .env, e.g. 0.19.0}
+    image: ghcr.io/alexsantos/ticket-bridge:${TICKET_BRIDGE_VERSION:?set TICKET_BRIDGE_VERSION in .env, e.g. 0.19.1}
+    # Also covers starting before the proxy is listening: the app exits if
+    # it can't open its database pool, and is started again.
     restart: unless-stopped
     ports:
       - "8080:8080"
     env_file:
       - .env
-    depends_on:
-      - cloud-sql-proxy
+
+  cloud-sql-proxy:
+    # Only started with COMPOSE_PROFILES=cloud-sql-proxy (see above).
+    profiles: ["cloud-sql-proxy"]
+    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.1
+    restart: unless-stopped
+    environment:
+      CSQL_PROXY_INSTANCE_CONNECTION_NAME: ${CLOUD_SQL_INSTANCE:-}
+      CSQL_PROXY_PRIVATE_IP: ${CLOUD_SQL_PRIVATE_IP:-false}
+      # Listen on the compose network (default is 127.0.0.1 inside the
+      # container, which `app` can't reach). No host port is published.
+      CSQL_PROXY_ADDRESS: 0.0.0.0
+      CSQL_PROXY_PORT: "5432"

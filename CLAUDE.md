@@ -884,9 +884,14 @@ instances, because nothing needed to:
 - **The database is the shared piece, and its HA is bought, not built.**
   Cloud SQL's regional failover over Patroni or replicas on the VMs:
   nothing to operate, and the connection name survives a failover.
-- **Cloud SQL Auth Proxy as a sidecar**, not a direct connection string:
-  IAM-authorised and encrypted with no certificates to manage, the same
-  tool section 4.2 already uses for migrations. Configured through its
+- **Direct private-IP connection by default, Cloud SQL Auth Proxy
+  optional** (0.19.1). VMs in the instance's VPC connect straight to its
+  private IP - one container fewer, nothing to authorise. The proxy
+  (IAM-authorised and encrypted, the same tool section 4.2 uses for
+  migrations) is a compose profile, enabled with
+  `COMPOSE_PROFILES=cloud-sql-proxy` in `.env`, for VMs that can't reach a
+  private IP. 0.19.0 always started the proxy, which the first real
+  deployment (private IP) didn't need. Configured through its
   `CSQL_PROXY_*` environment variables so `.env` stays the one file per
   deployment.
 - **`GET /ready`** checks the database (`SELECT 1`, 3-second limit) and

@@ -615,7 +615,7 @@ docker compose down -v    # stop and wipe the db volume too
 
 #### 3.6.1. Behind a reverse proxy under a path prefix
 
-`.env`'s `ROOT_PATH` (default `/` - the domain root, i.e. no prefix) is
+`.env`'s `ROOT_PATH` (empty by default - the domain root, i.e. no prefix) is
 for running behind a reverse proxy (e.g. HAProxy) that mounts the app
 under a path prefix instead, e.g. `/ticket-bridge`: a `path_beg
 /ticket-bridge` ACL routing to this container's port 8080, with the
@@ -625,7 +625,7 @@ slash when it's missing so relative asset paths resolve correctly (see
 below). Set `ROOT_PATH=/ticket-bridge` in `.env` to match.
 
 `ROOT_PATH` is passed to uvicorn's `--root-path` (see `Dockerfile`, which
-also bakes in `/` as its own default for plain `docker run` - section
+also bakes in an empty default for plain `docker run` - section
 3.5), which fixes ASGI-level path generation - the OpenAPI `servers`
 entry, redirects Starlette itself issues - so `/docs` works correctly
 under the prefix. That alone isn't sufficient, though:
@@ -682,6 +682,13 @@ Don't put new migrations in place and then wipe the volume to "re-run
 init" - `docker compose down -v` deletes all data.
 
 #### 3.6.3. Troubleshooting
+
+**Every request is logged with a double slash, but answers normally**
+(`"GET //health HTTP/1.1" 200 OK`): `ROOT_PATH=/` in `.env`, the default
+before 0.19.1. uvicorn's access log prints the root path followed by the
+request path, so `/` + `/health` shows as `//health`; the request itself
+was `/health`. Set `ROOT_PATH=` (empty) and recreate the container. A
+double slash with a **404** is the next problem below instead.
 
 **404s on every path, proxied requests still show the prefix in the
 logs** (`app` logs `GET /ticket-bridge/... 404`, or even
@@ -762,7 +769,7 @@ What makes it highly available is everything around the app:
                  load balancer          health check: GET /ready
                  ┌──────┴──────┐
                VM 1           VM 2       docker-compose.ha.yml, same .env
-          app + proxy    app + proxy
+               app            app        (+ Cloud SQL Auth Proxy, optional)
                  └──────┬──────┘
           Cloud SQL (regional, automatic failover)
 ```
@@ -779,18 +786,27 @@ every pooled connection before using it, so it recovers by itself
 afterwards.
 
 **2. Run `docker-compose.ha.yml` on each VM**, with the same `.env` on
-all of them. It runs the app and the [Cloud SQL Auth
-Proxy](https://cloud.google.com/sql/docs/postgres/sql-proxy), and no
-database:
+all of them. It runs the app and no database. If the VMs are in the
+instance's VPC, the app connects straight to its private IP:
 
 ```bash
 # .env - identical on every VM (start from .env.example)
-TICKET_BRIDGE_VERSION=0.19.0
-CLOUD_SQL_INSTANCE=PROJECT_ID:europe-west1:ticket-bridge-db
-CLOUD_SQL_PRIVATE_IP=false     # true if the VMs reach the instance by private IP
-DATABASE_URL=postgresql://ticketbridge:PASSWORD@cloud-sql-proxy:5432/ticketbridge
-ENVIRONMENT=production
+TICKET_BRIDGE_VERSION=0.19.1
+DATABASE_URL=postgresql://ticketbridge:PASSWORD@10.x.x.x:5432/ticketbridge
+ENVIRONMENT=production         # the panel must then be reached over HTTPS
 SECRETS_ENCRYPTION_KEY=...     # the SAME key everywhere
+```
+
+Add `?sslmode=require` to `DATABASE_URL` if the instance only accepts
+SSL connections. If the VMs can't reach a private IP, start the [Cloud
+SQL Auth Proxy](https://cloud.google.com/sql/docs/postgres/sql-proxy)
+next to the app instead - same file, enabled from `.env`:
+
+```bash
+COMPOSE_PROFILES=cloud-sql-proxy
+CLOUD_SQL_INSTANCE=PROJECT_ID:europe-west1:ticket-bridge-db
+CLOUD_SQL_PRIVATE_IP=false     # true to have the proxy use the private IP
+DATABASE_URL=postgresql://ticketbridge:PASSWORD@cloud-sql-proxy:5432/ticketbridge
 ```
 
 ```bash
@@ -807,7 +823,7 @@ The values that must match across VMs:
 - `ROOT_PATH`, `SESSION_COOKIE_NAME`, `SESSION_LIFETIME_HOURS` and the
   login lockout settings.
 
-The proxy authenticates as the VM's service account, which needs the
+With the proxy, it authenticates as the VM's service account, which needs the
 *Cloud SQL Client* role (`roles/cloudsql.client`). On a Compute Engine VM
 it uses the VM's own service account, with nothing else to configure.
 For a VM outside GCP, give it a service-account key in a
@@ -834,7 +850,24 @@ Integrating systems (webhooks, `POST /api/v1/events`, the inbox) and
 admins use only the load balancer's address, never a VM's.
 
 **4. Migrations run once**, from one machine, against the shared
-database - section 4.2 shows how through the proxy. For an upgrade:
+database. The image doesn't contain them: take `migrations/` from the
+release (`curl -sL https://github.com/alexsantos/ticket-bridge/archive/refs/tags/X.Y.Z.tar.gz
+| tar xz --strip-components=1 ticket-bridge-X.Y.Z/migrations`), and run
+them with a throwaway `psql`, using the same `.env`. On an empty database
+(002 is development seed data, so it's skipped):
+
+```bash
+docker run --rm --env-file .env -v "$PWD/migrations:/migrations:ro" \
+  postgres:17-alpine sh -c '
+    for f in /migrations/*.sql; do
+      case "$f" in *002_seed_example.sql) continue;; esac
+      echo "== $f"; psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f" || exit 1
+    done'
+```
+
+Through the proxy, add `--network <folder>_default` so `cloud-sql-proxy`
+resolves. On a database that already has the schema, run only the files
+newer than its version, one `-f` each. For an upgrade:
 apply the new migrations, then change `TICKET_BRIDGE_VERSION` and run
 `pull` and `up -d` on each VM in turn, so the load balancer always has
 one VM to send traffic to. If a release's migrations would break the
