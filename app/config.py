@@ -75,8 +75,11 @@ class Settings(BaseSettings):
     # Log level.
     log_level: str = "INFO"
 
-    # Environment: 'local' | 'staging' | 'production' - used only to adjust
-    # non-critical behavior (e.g. showing stack traces in the frontend).
+    # Environment name. Its one effect: anything other than 'local' marks
+    # the admin session cookie Secure (app/api/auth.py), so browsers only
+    # send it over HTTPS. 'local' lets you sign in over plain http:// in
+    # development; use e.g. 'production' anywhere served over HTTPS.
+    # Not validated - also shown in the startup log line.
     environment: str = "local"
 
 
