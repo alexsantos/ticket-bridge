@@ -1082,6 +1082,10 @@ plaintext or hash); `DELETE /api/v1/systems/{code}/api-keys/{key_id}` (or
 the "Revoke" button next to a key in the frontend) revokes one
 immediately.
 
+A key is refused with `403` while its system is inactive or archived. To post
+to an existing conversation, the system must subscribe to its topic or
+already have a ticket in it; otherwise that's a `403` too.
+
 **② Outbound secret** (the bridge → the system) — what the bridge sends on
 every webhook delivery, under *How the bridge signs in to this system*
 in the system's settings (API: `outbound_secret` / `clear_outbound_secret` on
@@ -1152,6 +1156,8 @@ as `admin_login_failed`, which is also what the throttle counts. It's
 per-username, not per-IP, so someone hammering `admin` can keep the real
 admin locked out for as long as they keep trying; if that happens, block
 the source at nginx.
+Trying many *different* usernames isn't locked out, so also rate-limit
+`/api/v1/auth/login` per client address there.
 
 **Default admin account**: migration `005` seeds one admin user:
 - Username: `admin`

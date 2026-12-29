@@ -54,6 +54,9 @@ async def test_unarchive_brings_it_back_inactive(admin):
     back = (await admin.post("/api/v1/systems/system_b/unarchive")).json()
     assert back["archived_at"] is None and back["active"] is False
     resp = await send_event(admin, SYSTEM_B_KEY, external_ref="B-1", status="new", topic_code="INFRA")
+    assert resp.status_code == 403  # still switched off (Decision 23)
+    await admin.patch("/api/v1/systems/system_b", json={"active": True})
+    resp = await send_event(admin, SYSTEM_B_KEY, external_ref="B-1", status="new", topic_code="INFRA")
     assert resp.status_code == 200  # its key works again
 
 

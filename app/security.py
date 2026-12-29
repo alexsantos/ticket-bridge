@@ -64,7 +64,7 @@ async def authenticate_system(x_api_key: str = Header(..., alias="X-API-Key")) -
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT k.system_code, s.archived_at FROM api_keys k
+                SELECT k.system_code, s.active, s.archived_at FROM api_keys k
                 JOIN systems s ON s.code = k.system_code
                 WHERE k.key_hash = %(hash)s AND k.active = TRUE
                 """,
@@ -82,6 +82,12 @@ async def authenticate_system(x_api_key: str = Header(..., alias="X-API-Key")) -
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"System '{row['system_code']}' is archived. Ask an admin to unarchive it.",
+        )
+    if not row["active"]:
+        # Switched off means both directions (CLAUDE.md Decision 23).
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"System '{row['system_code']}' is inactive. Ask an admin to switch it on.",
         )
     return row["system_code"]
 
@@ -114,6 +120,12 @@ def hash_password(raw_password: str) -> str:
 def verify_password(raw_password: str, password_hash: str) -> bool:
     """Checks a plaintext password against a stored bcrypt hash."""
     return bcrypt.checkpw(raw_password.encode("utf-8"), password_hash.encode("utf-8"))
+
+
+# Hash of a discarded random password, at hash_password's own cost. Login
+# checks against it when the username doesn't exist, so that takes as long
+# as a wrong password and doesn't reveal which usernames are real.
+UNKNOWN_USER_HASH = "$2b$12$Qjyk83E/XApdKKblqrBmV.EFCxMQjTqsHDQ6rzUMZT2tfuDTAx5la"
 
 
 def generate_session_token() -> tuple[str, str]:

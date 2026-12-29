@@ -910,6 +910,41 @@ a single-instance crash would). Pull-mode inboxes still have no leases
 are applied once, by hand, not by the app at startup - two instances
 racing to migrate is a problem this avoids by not having it.
 
+## Decision 23 — What a security review tightened
+
+**Problem closed**: a review found that one mistyped system URL stopped
+every delivery, that a system could write to any conversation whose UUID
+it knew, that a switched-off system's key still worked, and that login
+revealed which usernames exist and stored whatever it was sent.
+
+**Decision made**:
+
+- **Any failure to deliver is a failed delivery.** `dispatcher.deliver()`
+  turns every exception into a `DeliveryError`. A sync batch is one
+  transaction, so an exception escaping it rolled back the `sent` marks
+  of messages already delivered and sent them again on every run. URL,
+  secret and header settings are also validated when saved. Errors that
+  could quote the secret are reported without their text, since they go
+  to the audit log.
+- **Posting to an existing conversation takes a subscription to its
+  topic, or a ticket already in it** (`_may_post`), otherwise `403`. The
+  second half is deliberate: a system that unsubscribed stops receiving
+  (Decision 8), but can still close the ticket it has open.
+- **Inactive means both directions**: `authenticate_system` refuses an
+  inactive system's key with `403`, for events and inbox alike. Messages
+  waiting for a pull system stay waiting.
+- **Login**: username at most 128 characters and password at most 72
+  *bytes* (bcrypt's limit), refused before anything is stored; an unknown
+  username is checked against a dummy hash so it takes as long as a wrong
+  password; bcrypt runs in a thread, and at most two logins are handled
+  at once per instance, so a flood can't stall the API or take every
+  database connection.
+
+**Consciously not done**: no per-IP login limit in the app - it would
+need trusted `X-Forwarded-For` handling (Decision 11), so rate-limit
+`/api/v1/auth/login` at the reverse proxy. Under a flood, real logins
+queue behind it.
+
 ## What this skeleton assumes and leaves undecided
 
 - **Field-conflict reconciliation** (who "wins" when both systems write the

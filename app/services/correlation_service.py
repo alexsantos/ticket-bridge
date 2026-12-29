@@ -26,6 +26,10 @@ class TopicMismatch(ValueError):
     """Raised when a request's topic_code conflicts with a conversation's existing (immutable) topic_code."""
 
 
+class NotAllowedInConversation(ValueError):
+    """Raised when a system neither subscribes to a conversation's topic nor already takes part in it."""
+
+
 async def find_or_create_conversation(
     conn: AsyncConnection,
     *,
@@ -49,7 +53,9 @@ async def find_or_create_conversation(
       - If `conversation_id` is provided, the conversation must already
         exist. `topic_code`, if also provided, must match the conversation's
         stored value (topics are immutable after creation) - a mismatch
-        raises TopicMismatch. The conversation's `overall_status` becomes
+        raises TopicMismatch. The source must subscribe to that topic, or
+        already have a ticket in the conversation - otherwise
+        NotAllowedInConversation. The conversation's `overall_status` becomes
         this event's `status`: it always follows the latest event, from
         whichever system sent it.
       - If not provided, a new conversation is created with the source
@@ -71,6 +77,10 @@ async def find_or_create_conversation(
                 raise TopicMismatch(
                     f"Conversation {conversation_id} belongs to topic '{row['topic_code']}', "
                     f"not '{topic_code}' - topics are immutable after creation."
+                )
+            if not await _may_post(cur, conversation_id=conversation_id, source=source, topic_code=row["topic_code"]):
+                raise NotAllowedInConversation(
+                    f"System '{source}' must be subscribed to topic '{row['topic_code']}' to post to this conversation."
                 )
             topic_code = row["topic_code"]
             subject = row["subject"]
@@ -114,6 +124,27 @@ async def find_or_create_conversation(
         )
 
     return conversation_id, created, topic_code, subject, conversation_ref
+
+
+async def _may_post(cur, *, conversation_id: UUID, source: str, topic_code: str) -> bool:
+    """
+    Knowing a conversation_id isn't permission to write to it. A system that
+    unsubscribed can still update a ticket it already has there (e.g. close
+    it) - unsubscribing only stops what it receives. CLAUDE.md Decision 23.
+    """
+    await cur.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM system_topic_subscriptions
+            WHERE system_code = %(source)s AND topic_code = %(topic_code)s
+        ) OR EXISTS (
+            SELECT 1 FROM conversation_participants
+            WHERE system_code = %(source)s AND conversation_id = %(cid)s
+        ) AS allowed
+        """,
+        {"source": source, "topic_code": topic_code, "cid": conversation_id},
+    )
+    return (await cur.fetchone())["allowed"]
 
 
 async def _upsert_participant(
