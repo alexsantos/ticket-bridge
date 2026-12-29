@@ -5,12 +5,14 @@ Request/response contracts for the REST endpoints. Kept separate from
 models.py (internal domain) so that evolving the public API doesn't force
 changes to the internal structure, and vice versa.
 """
+import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 
 class CanonicalStatus(StrEnum):
@@ -35,9 +37,21 @@ class CanonicalStatus(StrEnum):
 # Systems/Topics/Conversations/Audit frontend. See app/security.py,
 # app/api/auth.py, CLAUDE.md Decision 11.
 # ---------------------------------------------------------------------------
+def _fits_bcrypt(value: str) -> str:
+    """bcrypt's hard input limit is 72 *bytes* - fewer characters than that once accents are involved."""
+    if len(value.encode("utf-8")) > 72:
+        raise ValueError("Use at most 72 bytes (accented letters count as two or more).")
+    return value
+
+
+Password = Annotated[str, AfterValidator(_fits_bcrypt)]
+
+
 class LoginRequest(BaseModel):
-    username: str
-    password: str = Field(max_length=72)  # bcrypt's hard input limit
+    # Bounded because every failed login stores it in audit_log, before any
+    # authentication. Longer than UserCreate allows, for users inserted by hand.
+    username: str = Field(max_length=128)
+    password: Password
 
 
 class UserOut(BaseModel):
@@ -50,8 +64,8 @@ class UserOut(BaseModel):
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(max_length=72)
-    new_password: str = Field(min_length=8, max_length=72)
+    current_password: Password
+    new_password: Password = Field(min_length=8)
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +204,40 @@ def _check_auth_config(value: dict[str, Any] | None) -> dict[str, Any] | None:
     unknown = set(value) - AUTH_CONFIG_KEYS
     if unknown:
         raise ValueError(f"Unknown auth_config keys: {sorted(unknown)} (allowed: {sorted(AUTH_CONFIG_KEYS)}).")
+    header, prefix = value.get("header"), value.get("value_prefix")
+    if "header" in value and not (isinstance(header, str) and _HEADER_NAME.fullmatch(header)):
+        raise ValueError("auth_config.header is not a valid HTTP header name.")
+    if "value_prefix" in value and not (isinstance(prefix, str) and _HEADER_PREFIX.fullmatch(prefix)):
+        raise ValueError("auth_config.value_prefix can only contain plain ASCII characters.")
+    return value
+
+
+# What can go in an HTTP header. Checked when saving, so a typo is reported
+# to the admin rather than failing every later delivery (CLAUDE.md Decision 23).
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HEADER_PREFIX = re.compile(r"(?:[\x21-\x7e][\x20-\x7e]*)?")
+_HEADER_SECRET = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?")
+
+
+def _check_outbound_secret(value: str | None) -> str | None:
+    if value and not _HEADER_SECRET.fullmatch(value):
+        raise ValueError(
+            "The secret is sent in an HTTP header, so it can only contain plain ASCII "
+            "characters, with no line breaks and no space at the start or end."
+        )
+    return value
+
+
+def _check_base_url(value: str | None) -> str | None:
+    if value is None:
+        return value
+    try:
+        parts = urlsplit(value)
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+    except ValueError:  # e.g. a port above 65535, an unclosed IPv6 bracket
+        valid = False
+    if not valid or re.search(r"[\s\x00-\x1f\x7f]", value):
+        raise ValueError("Enter a full http:// or https:// URL, with a valid host and port.")
     return value
 
 
@@ -228,6 +276,8 @@ class SystemCreate(BaseModel):
     )
 
     _auth_config_keys = field_validator("auth_config")(_check_auth_config)
+    _base_url_valid = field_validator("base_url")(_check_base_url)
+    _outbound_secret_valid = field_validator("outbound_secret")(_check_outbound_secret)
 
     @model_validator(mode="after")
     def _push_needs_a_url(self):
@@ -252,6 +302,8 @@ class SystemUpdate(BaseModel):
     )
 
     _auth_config_keys = field_validator("auth_config")(_check_auth_config)
+    _base_url_valid = field_validator("base_url")(_check_base_url)
+    _outbound_secret_valid = field_validator("outbound_secret")(_check_outbound_secret)
 
 
 class SystemOut(BaseModel):

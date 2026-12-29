@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 class DeliveryError(Exception):
-    """Raised when delivery to an external system fails (HTTP error or timeout)."""
+    """Raised when delivery to an external system fails, for whatever reason."""
 
 
 async def deliver(
@@ -67,7 +67,24 @@ async def deliver(
         raise DeliveryError(
             f"HTTP {exc.response.status_code} from {base_url}: {exc.response.text[:500]}"
         ) from exc
+    except httpx.LocalProtocolError as exc:
+        # The request itself is invalid, typically the secret's characters.
+        # httpx quotes the header value in its message, so don't repeat it:
+        # this text ends up in the audit log.
+        raise DeliveryError(
+            f"Could not build a valid request to {base_url} - check the system's secret and header settings."
+        ) from exc
     except httpx.RequestError as exc:
         raise DeliveryError(f"Network error contacting {base_url}: {exc}") from exc
+    except Exception as exc:
+        # Not everything is an httpx error (an out-of-range port, a secret
+        # that isn't ASCII, ...). Anything escaping here would roll back the
+        # whole sync batch and resend what it already delivered (CLAUDE.md
+        # Decision 23). Only the type is reported, as the message may quote
+        # part of the secret.
+        logger.error("Unexpected %s delivering to %s", type(exc).__name__, base_url)
+        raise DeliveryError(
+            f"Could not send to {base_url} ({type(exc).__name__}) - check the system's URL and secret."
+        ) from exc
 
     logger.info("Delivery succeeded for %s", base_url)

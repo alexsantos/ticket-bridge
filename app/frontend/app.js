@@ -1206,8 +1206,8 @@ function openSystemSheet(system) {
 
     systemForm.code.disabled = !!system;
     $("system-code-footer").textContent = system
-        ? "The code can't be changed. An inactive system doesn't receive messages."
-        : "The code identifies this system in the API and can't be changed later. An inactive system doesn't receive messages.";
+        ? "The code can't be changed. An inactive system can't send or receive messages."
+        : "The code identifies this system in the API and can't be changed later. An inactive system can't send or receive messages.";
     if (system) {
         systemForm.code.value = system.code;
         systemForm.name.value = system.name;

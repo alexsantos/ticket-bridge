@@ -13,7 +13,9 @@ Flow (all within a single transaction):
   2. If creating a new conversation, validates the requested topic exists,
      is active, and that the source system is subscribed to it (a system
      may not open a ticket under a topic it doesn't itself subscribe to).
-  3. Creates or locates the conversation (correlation_service).
+  3. Creates or locates the conversation (correlation_service). Posting to
+     an existing one takes a subscription to its topic, or a ticket already
+     in it.
   4. Performs fan-out: every system currently subscribed to the
      conversation's topic (except the source, and narrowed by the explicit
      `recipients` list if provided) gets an outbox entry, built from the
@@ -62,6 +64,8 @@ async def receive_event(
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
             except correlation_service.TopicMismatch as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except correlation_service.NotAllowedInConversation as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
 
             await record_audit(
                 conn,
